@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Detector de Notas Musicales</title>
+    <style>
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background-color: #1e1e2e;
+            color: #cdd6f4;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            margin: 0;
+        }
+        h1 { font-size: 1.5rem; text-align: center; color: #89b4fa; }
+        .controls { margin-bottom: 20px; }
+        button {
+            background-color: #a6e3a1;
+            color: #11111b;
+            border: none;
+            padding: 12px 24px;
+            font-size: 1.2rem;
+            border-radius: 8px;
+            font-weight: bold;
+            cursor: pointer;
+            box-shadow: 0 4px 6px rgba(0,0,0,0.3);
+            transition: transform 0.1s;
+        }
+        button:active { transform: scale(0.95); }
+        .dashboard {
+            background-color: #313244;
+            padding: 20px;
+            border-radius: 12px;
+            width: 90%;
+            max-width: 400px;
+            text-align: center;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+            margin-bottom: 20px;
+        }
+        .data-row {
+            margin: 10px 0;
+            font-size: 1.2rem;
+            display: flex;
+            justify-content: space-between;
+            border-bottom: 1px solid #45475a;
+            padding-bottom: 5px;
+        }
+        .data-value { font-weight: bold; color: #f9e2af; }
+        canvas {
+            background-color: #fdf6e3;
+            border-radius: 8px;
+            box-shadow: 0 4px 10px rgba(0,0,0,0.5);
+            max-width: 100%;
+        }
+        .note-warning {
+            font-size: 0.85rem;
+            color: #f38ba8;
+            margin-top: 15px;
+            text-align: center;
+            max-width: 400px;
+        }
+    </style>
+</head>
+<body>
+
+    <h1>Detector Monofónico de Notas</h1>
+
+    <div class="controls">
+        <button id="btnStart">Iniciar detección</button>
+    </div>
+
+    <div class="dashboard">
+        <div class="data-row"><span>Nota:</span> <span id="valNote" class="data-value">--</span></div>
+        <div class="data-row"><span>Frecuencia:</span> <span id="valFreq" class="data-value">0 Hz</span></div>
+        <div class="data-row"><span>Duración:</span> <span id="valTime" class="data-value">0 ms</span></div>
+        <div class="data-row"><span>Figura (100 BPM):</span> <span id="valFigure" class="data-value">--</span></div>
+    </div>
+
+    <canvas id="staff" width="400" height="200"></canvas>
+
+    <div class="note-warning">
+        * Para que el micrófono funcione en celulares, este archivo debe cargarse a través de HTTPS (o localhost).
+    </div>
+
+    <script>
+        // --- CONFIGURACIÓN DE AUDIO Y VARIABLES ---
+        let audioCtx, analyser, microphone;
+        let isDetecting = false;
+        let currentNote = -1;       // Número MIDI de la nota actual
+        let noteStartTime = 0;      // Cuándo empezó a sonar la nota
+        let lastPitchTime = 0;      // Para tolerar micro-silencios sin cortar la nota
+        
+        // Nombres de las notas musicales
+        const noteNames = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+        
+        // Elementos del DOM
+        const btnStart = document.getElementById('btnStart');
+        const valNote = document.getElementById('valNote');
+        const valFreq = document.getElementById('valFreq');
+        const valTime = document.getElementById('valTime');
+        const valFigure = document.getElementById('valFigure');
+        const canvas = document.getElementById('staff');
+        const ctx = canvas.getContext('2d');
+
+        // Dibujar el pentagrama vacío al inicio
+        drawStaff(-1, "");
+
+        // --- INICIALIZACIÓN DEL MICRÓFONO ---
+        btnStart.addEventListener('click', async () => {
+            if (isDetecting) return;
+            try {
+                // Se requiere interacción del usuario para iniciar AudioContext
+                audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+                
+                // Pedir permisos de micrófono
+                const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+                
+                analyser = audioCtx.createAnalyser();
+                analyser.fftSize = 2048; // Tamaño del buffer para buena resolución
+                
+                microphone = audioCtx.createMediaStreamSource(stream);
+                microphone.connect(analyser);
+                
+                isDetecting = true;
+                btnStart.innerText = "Escuchando...";
+                btnStart.style.backgroundColor = "#f38ba8"; // Cambia color a rojo indicando uso
+                
+                updatePitch(); // Iniciar ciclo de detección
+            } catch (err) {
+                alert("Error al acceder al micrófono. Asegúrate de dar permisos y de usar HTTPS o Localhost.\n\nDetalle: " + err);
+            }
+        });
+
+        // --- ALGORITMO DE AUTOCORRELACIÓN PARA FRECUENCIA ---
+        function autoCorrelate(buf, sampleRate) {
+            // 1. Calcular el volumen (RMS) para ignorar el ruido de fondo (Gate de ruido)
+            let rms = 0;
+            for (let i = 0; i < buf.length; i++) {
+                rms += buf[i] * buf[i];
+            }
+            rms = Math.sqrt(rms / buf.length);
+            
+            // Si el volumen es muy bajo, asumimos silencio
+            if (rms < 0.015) return -1;
+
+            // 2. Autocorrelación estándar
+            let r1 = 0, r2 = buf.length - 1, thres = 0.2;
+            for (let i = 0; i < buf.length / 2; i++)
+                if (Math.abs(buf[i]) < thres) { r1 = i; break; }
+            for (let i = 1; i < buf.length / 2; i++)
+                if (Math.abs(buf[buf.length - i]) < thres) { r2 = buf.length - i; break; }
+
+            buf = buf.slice(r1, r2);
+            let c = new Array(buf.length).fill(0);
+            for (let i = 0; i < buf.length; i++) {
+                for (let j = 0; j < buf.length - i; j++) {
+                    c[i] = c[i] + buf[j] * buf[j + i];
+                }
+            }
+
+            // Encontrar el primer pico
+            let d = 0; while (c[d] > c[d + 1]) d++;
+            let maxval = -1, maxpos = -1;
+            for (let i = d; i < buf.length; i++) {
+                if (c[i] > maxval) {
+                    maxval = c[i];
+                    maxpos = i;
+                }
+            }
+            let T0 = maxpos;
+
+            // Interpolación parabólica para mejorar precisión
+            let x1 = c[T0 - 1], x2 = c[T0], x3 = c[T0 + 1];
+            let a = (x1 + x3 - 2 * x2) / 2;
+            let b = (x3 - x1) / 2;
+            if (a) T0 = T0 - b / (2 * a);
+
+            return sampleRate / T0; // Devolver frecuencia en Hz
+        }
+
+        // --- LÓGICA DE NOTAS Y DURACIÓN ---
+        function updatePitch() {
+            let buf = new Float32Array(analyser.fftSize);
+            analyser.getFloatTimeDomainData(buf);
+            let pitch = autoCorrelate(buf, audioCtx.sampleRate);
+            let now = performance.now();
+
+            if (pitch !== -1 && pitch > 50 && pitch < 2000) { // Rango vocal razonable
+                // Convertir Frecuencia a Número de Nota MIDI
+                // A4 (La) = 440Hz = Nota MIDI 69
+                let note = Math.round(12 * (Math.log(pitch / 440) / Math.LN2)) + 69;
+
+                // Si detectamos una nota nueva
+                if (currentNote !== note) {
+                    currentNote = note;
+                    noteStartTime = now;
+                }
+                lastPitchTime = now;
+
+                // Calcular duraciones
+                let durationMs = Math.round(now - noteStartTime);
+                let octave = Math.floor(note / 12) - 1;
+                let noteName = noteNames[note % 12];
+                let figure = getFigure(durationMs);
+
+                // Actualizar Interfaz
+                valFreq.innerText = Math.round(pitch) + " Hz";
+                valNote.innerText = noteName + octave;
+                valTime.innerText = durationMs + " ms";
+                valFigure.innerText = figure.name;
+
+                // Dibujar
+                drawStaff(note, figure.type);
+            } else {
+                // Hay silencio. Dejamos un margen de 150ms para no cortar notas por fluctuaciones de voz
+                if (now - lastPitchTime > 150) {
+                    currentNote = -1;
+                    valFreq.innerText = "-- Hz";
+                }
+            }
+
+            // Repetir ciclo
+            requestAnimationFrame(updatePitch);
+        }
+
+        // --- CÁLCULO DE FIGURAS MUSICALES (100 BPM) ---
+        // A 100 BPM: 1 Negra = 600ms
+        function getFigure(duration) {
+            if (duration < 450) return { name: "Corchea", type: "eighth" };
+            if (duration < 900) return { name: "Negra", type: "quarter" };
+            if (duration < 1800) return { name: "Blanca", type: "half" };
+            return { name: "Redonda", type: "whole" };
+        }
+
+        // --- DIBUJO DEL PENTAGRAMA ---
+        function drawStaff(midiNote, figureType) {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            
+            // Dibujar las 5 líneas del pentagrama (Clave de Sol)
+            // Las líneas representan E4, G4, B4, D5, F5
+            ctx.strokeStyle = "#000";
+            ctx.lineWidth = 2;
+            const startY = 60;  // Altura de la línea superior (F5)
+            const spacing = 15; // Espacio entre líneas
+            
+            for (let i = 0; i < 5; i++) {
+                ctx.beginPath();
+                ctx.moveTo(30, startY + (i * spacing));
+                ctx.lineTo(370, startY + (i * spacing));
+                ctx.stroke();
+            }
+
+            // Dibujar clave de Sol simple (una "G")
+            ctx.font = "40px serif";
+            ctx.fillStyle = "#000";
+            ctx.fillText("𝄞", 40, startY + 45);
+
+            if (midiNote === -1) return; // Si no hay nota, terminamos de dibujar
+
+            // Mapeo diatónico para colocar la nota en el eje Y correcto
+            // MIDI 60 (C4) está debajo del pentagrama
+            const octave = Math.floor(midiNote / 12) - 1;
+            const pitchClass = midiNote % 12;
+            const isSharp = [1, 3, 6, 8, 10].includes(pitchClass); // C#, D#, F#, G#, A#
+            
+            // Pasos diatónicos desde C (C=0, D=1, E=2, F=3, G=4, A=5, B=6)
+            const diatonicMap = [0, 0, 1, 1, 2, 3, 3, 4, 4, 5, 5, 6];
+            let diatonicStep = diatonicMap[pitchClass] + (octave - 4) * 7;
+            
+            // F5 (línea superior) es el paso diatónico 10 desde C4
+            // El centro del pentagrama (B4) es el paso 6, Y = startY + 2*spacing = 90
+            const stepHeight = spacing / 2;
+            const baseY = startY + (4 * spacing) + stepHeight; // Base: Espacio debajo de la primera línea (D4, paso 1)
+            const noteY = baseY - ((diatonicStep - 1) * stepHeight);
+            const noteX = 200;
+
+            // Dibujar líneas adicionales (ledger lines) si la nota sale del pentagrama
+            if (noteY > startY + (4 * spacing)) { // Por debajo del pentagrama (ej. C4)
+                for (let y = startY + 5 * spacing; y <= noteY; y += spacing) {
+                    ctx.beginPath(); ctx.moveTo(noteX - 15, y); ctx.lineTo(noteX + 15, y); ctx.stroke();
+                }
+            } else if (noteY < startY) { // Por encima del pentagrama (ej. A5)
+                for (let y = startY - spacing; y >= noteY; y -= spacing) {
+                    ctx.beginPath(); ctx.moveTo(noteX - 15, y); ctx.lineTo(noteX + 15, y); ctx.stroke();
+                }
+            }
+
+            // Sostenido (#)
+            if (isSharp) {
+                ctx.font = "20px Arial";
+                ctx.fillText("♯", noteX - 25, noteY + 6);
+            }
+
+            // Dibujar la figura musical basada en la duración
+            ctx.beginPath();
+            ctx.ellipse(noteX, noteY, 10, 8, -Math.PI / 8, 0, 2 * Math.PI);
+            
+            if (figureType === "whole" || figureType === "half") {
+                // Redonda o Blanca son huecas
+                ctx.fillStyle = "#fff";
+                ctx.fill();
+                ctx.stroke();
+            } else {
+                // Negra y Corchea son rellenas
+                ctx.fillStyle = "#000";
+                ctx.fill();
+            }
+
+            // Dibujar la plica (palo) para todas excepto la Redonda
+            if (figureType !== "whole") {
+                ctx.beginPath();
+                // Si la nota está por encima del centro, el palo va hacia abajo
+                let stemDir = noteY < startY + (2 * spacing) ? 1 : -1; 
+                let stemX = stemDir === 1 ? noteX - 9 : noteX + 9;
+                ctx.moveTo(stemX, noteY);
+                ctx.lineTo(stemX, noteY + (stemDir * 35));
+                ctx.stroke();
+
+                // Dibujar el corchete (banderita) para la Corchea
+                if (figureType === "eighth") {
+                    ctx.beginPath();
+                    ctx.moveTo(stemX, noteY + (stemDir * 35));
+                    ctx.quadraticCurveTo(stemX + 15, noteY + (stemDir * 20), stemX + 5, noteY + (stemDir * 10));
+                    ctx.stroke();
+                }
+            }
+        }
+    </script>
+</body>
+</html>
